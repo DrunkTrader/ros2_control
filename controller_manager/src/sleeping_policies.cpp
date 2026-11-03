@@ -27,19 +27,28 @@ bool sleep_for_sim_time(
   std::shared_ptr<controller_manager::ControllerManager> cm,
   controller_manager::ControlLoopState & state)
 {
-  // Implement sleep logic for simulated time
+  // Sleep a relative period instead of waiting for `previous_time + period`: after a backward
+  // clock jump (e.g. a simulation reset) `previous_time` belongs to the old timeline, so that
+  // absolute deadline would block until the new timeline catches up.
   try
   {
-    cm->get_clock()->sleep_until(state.previous_time + state.period);
+    // sleep_for() returns false instead of throwing when the sleep was interrupted, e.g. by the
+    // shutdown of the context or a change of the time source
+    if (!cm->get_clock()->sleep_for(rclcpp::Duration(state.period)))
+    {
+      RCLCPP_ERROR(
+        cm->get_logger(), "sleep_for was interrupted. Exiting control loop and aborting....");
+      return false;
+    }
   }
   catch (const std::runtime_error & e)
   {
     RCLCPP_ERROR(
-      cm->get_logger(), "sleep_until failed with error: %s. Exiting control loop and aborting....",
+      cm->get_logger(), "sleep_for failed with error: %s. Exiting control loop and aborting....",
       e.what());
     return false;
   }
-  return true;  // Placeholder return value
+  return true;
 }
 
 void sleep_for_blocking_read_write(
@@ -47,26 +56,19 @@ void sleep_for_blocking_read_write(
   const controller_manager::ControlLoopTimingConfig & config,
   controller_manager::ControlLoopState & state)
 {
-  const bool cycle_too_short = (state.cycle_end_time - state.previous_time).nanoseconds() <
-                               static_cast<rcl_duration_value_t>(config.minimum_cycle_time * 1e9);
-  // Nothing blocked, but without ACTIVE hardware that is expected: write() is not called and an
-  // INACTIVE or UNCONFIGURED component can't pace the loop, so keep update_rate silently.
-  if (cycle_too_short && !cm->has_active_hardware_components())
-  {
-    sleep_for_periodic_cycle(cm, config, state);
-    return;
-  }
-  if (cycle_too_short)
+  // Implement sleep logic for blocking read/write
+  if (
+    (state.cycle_end_time - state.previous_time).nanoseconds() <
+    static_cast<rcl_duration_value_t>(config.minimum_cycle_time * 1e9))
   {
     RCLCPP_WARN_THROTTLE(
       cm->get_logger(), *cm->get_clock(), 1000,
       "Last control cycle was shorter than the minimum cycle time while blocking read or "
-      "write is configured. Is the hardware interface not blocking correctly?");
+      "write is configured. Is the hardware interface not blocking correctly? Note: This "
+      "might happen when the hardware component that should block is not active.");
     std::this_thread::sleep_for(
       std::chrono::microseconds(static_cast<int>(config.minimum_cycle_time * 1e6)));
   }
-  // Keep the periodic schedule current, so that a later fallback doesn't see a huge overrun
-  state.next_iteration_time = std::chrono::steady_clock::now();
 }
 
 void sleep_for_periodic_cycle(
